@@ -1,0 +1,146 @@
+name: build
+
+# Unofficial CI builds of upstream rakshasa rtorrent + libtorrent, in every
+# supported variant. Decoupled from the xirvik forks: this repo clones rakshasa
+# directly, so it survives any fork re-sync. Builds in a debian:13 container so
+# the dynamic deps match the production fleet; only libtorrent is static.
+#
+# Variants: {amd64, arm64} x {xmlrpc-c, tinyxml2} x {debug, stripped}.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"          # daily rebuild of upstream master
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "rakshasa/{rtorrent,libtorrent} ref (branch / tag / SHA)"
+        default: "master"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        backend: [xmlrpc-c, tinyxml2]
+        symbols: [debug, stripped]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm     # free on public repos; private needs paid arm runners
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: debian:13
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            git ca-certificates build-essential g++ \
+            autoconf automake libtool pkg-config \
+            libncurses-dev libcurl4-openssl-dev libssl-dev zlib1g-dev
+          case "${{ matrix.backend }}" in
+            xmlrpc-c) apt-get install -y --no-install-recommends libxmlrpc-c++9-dev libxmlrpc-core-c3-dev ;;
+            tinyxml2) apt-get install -y --no-install-recommends libtinyxml2-dev ;;
+          esac
+
+      - name: Clone upstream at ${{ inputs.ref || 'master' }}
+        env:
+          REF: ${{ inputs.ref || 'master' }}
+        run: |
+          set -eux
+          git clone https://github.com/rakshasa/libtorrent.git libtorrent
+          git -C libtorrent checkout "$REF"
+          git clone https://github.com/rakshasa/rtorrent.git rtorrent
+          git -C rtorrent checkout "$REF"
+          echo "LT_SHA=$(git -C libtorrent rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "RT_SHA=$(git -C rtorrent rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build libtorrent (static)
+        run: |
+          set -eux
+          cd libtorrent
+          autoreconf -fvi
+          ./configure --prefix="$GITHUB_WORKSPACE/lt-static" --enable-static --disable-shared
+          make -j"$(nproc)" && make install
+          ! ls "$GITHUB_WORKSPACE/lt-static/lib/"*.so* 2>/dev/null
+
+      - name: Build rtorrent (${{ matrix.backend }})
+        run: |
+          set -eux
+          case "${{ matrix.backend }}" in
+            xmlrpc-c) BACKEND_FLAG=--with-xmlrpc-c ;;
+            tinyxml2) BACKEND_FLAG=--with-xmlrpc-tinyxml2 ;;
+          esac
+          cd rtorrent
+          autoreconf -fvi
+          PKG_CONFIG_PATH="$GITHUB_WORKSPACE/lt-static/lib/pkgconfig" ./configure "$BACKEND_FLAG"
+          make -j"$(nproc)"
+          if ldd src/rtorrent | grep -q 'libtorrent\.so'; then
+            echo "ERROR: rtorrent dynamically links libtorrent.so"; ldd src/rtorrent; exit 1
+          fi
+
+      - name: Package
+        env:
+          NAME: rtorrent-${{ matrix.arch }}-${{ matrix.backend }}-${{ matrix.symbols }}
+        run: |
+          set -eux
+          mkdir -p out
+          cp rtorrent/src/rtorrent "out/$NAME"
+          [ "${{ matrix.symbols }}" = "stripped" ] && strip "out/$NAME" || true
+          printf 'rtorrent %s / libtorrent %s | %s %s %s | debian:13 | run %s\n' \
+            "$RT_SHA" "$LT_SHA" "${{ matrix.arch }}" "${{ matrix.backend }}" "${{ matrix.symbols }}" "$GITHUB_RUN_ID" > "out/$NAME.id"
+          cat "out/$NAME.id"; ls -lh "out/$NAME"
+          ldd "out/$NAME" | sort | sed 's/^/  /'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtorrent-${{ matrix.arch }}-${{ matrix.backend }}-${{ matrix.symbols }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Build manifest
+        run: |
+          set -eux
+          ( cd dist && cat *.id ) > dist/MANIFEST.txt
+          echo "=== variants ==="; cat dist/MANIFEST.txt
+          ls -lh dist
+      - name: Publish rolling "latest" pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "rtorrent CI builds — ${{ inputs.ref || 'master' }} (latest)"
+          prerelease: true
+          body: |
+            Unofficial CI builds of upstream **rakshasa rtorrent + libtorrent**
+            (libtorrent statically linked), built in a `debian:13` container — matching the
+            production fleet ABI. For testing / stack-trace reporting, **not** official releases.
+
+            Ref: `${{ inputs.ref || 'master' }}`. Variants attached:
+            `{amd64,arm64} × {xmlrpc-c,tinyxml2} × {debug,stripped}`.
+            Per-binary provenance (rtorrent/libtorrent SHA + flags) is in each `*.id` and `MANIFEST.txt`.
+          files: |
+            dist/rtorrent-*
+            dist/MANIFEST.txt
