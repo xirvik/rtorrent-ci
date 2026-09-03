@@ -144,3 +144,31 @@ jobs:
           files: |
             dist/rtorrent-*
             dist/MANIFEST.txt
+
+  keepalive:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub disables a scheduled workflow after 60 days without a push to
+      # the repository. Workflow runs do not count as activity, so a cron-only
+      # repo such as this one silently switches itself off. Deliberately not a
+      # dependent of build/release: the clock has to be reset even while the
+      # upstream build is broken.
+      - name: Push an empty commit before the 60-day disable
+        env:
+          MAX_IDLE_DAYS: 50
+        run: |
+          idle=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+
+          if [ "$idle" -lt "$MAX_IDLE_DAYS" ]; then
+            echo "Last commit ${idle}d ago, under ${MAX_IDLE_DAYS}d. Nothing to do."
+            exit 0
+          fi
+
+          git config user.name  "xirvik"
+          git config user.email "community@xirvik.net"
+          git commit --allow-empty -m "Keep the scheduled build alive"
+          git push
